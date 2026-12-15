@@ -1,0 +1,141 @@
+name: Build APK from zip
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+env:
+  GODOT_VERSION: "4.3"
+  GODOT_RELEASE: "stable"
+
+jobs:
+  build-apk:
+    name: Export debug APK
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: src/ArcadeTagGame
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Unpack ArcadeTagGame.zip
+        working-directory: .
+        run: |
+          set -euo pipefail
+          test -f ArcadeTagGame.zip || { echo "::error::ArcadeTagGame.zip is missing from the repository root"; exit 1; }
+          mkdir -p src
+          unzip -q ArcadeTagGame.zip -d src
+          ls src/ArcadeTagGame
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: "platform-tools platforms;android-34 build-tools;34.0.0"
+
+      - name: Cache Godot downloads
+        uses: actions/cache@v4
+        with:
+          path: ~/godot-cache
+          key: godot-${{ env.GODOT_VERSION }}-${{ env.GODOT_RELEASE }}-v1
+
+      - name: Install Godot and official export templates
+        run: |
+          set -euo pipefail
+          VER="${GODOT_VERSION}-${GODOT_RELEASE}"
+          BASE="https://github.com/godotengine/godot/releases/download/${VER}"
+          mkdir -p ~/godot-cache
+          [ -f ~/godot-cache/godot.zip ] || wget -q "${BASE}/Godot_v${VER}_linux.x86_64.zip" -O ~/godot-cache/godot.zip
+          [ -f ~/godot-cache/templates.tpz ] || wget -q "${BASE}/Godot_v${VER}_export_templates.tpz" -O ~/godot-cache/templates.tpz
+          unzip -q -o ~/godot-cache/godot.zip -d ~/godot-bin
+          sudo mv ~/godot-bin/Godot_v${VER}_linux.x86_64 /usr/local/bin/godot
+          sudo chmod +x /usr/local/bin/godot
+          TEMPLATE_DIR="$HOME/.local/share/godot/export_templates/${GODOT_VERSION}.${GODOT_RELEASE}"
+          mkdir -p "$TEMPLATE_DIR"
+          unzip -q -o ~/godot-cache/templates.tpz -d ~/templates-tmp
+          mv ~/templates-tmp/templates/* "$TEMPLATE_DIR/"
+          godot --version
+          ls "$TEMPLATE_DIR" | head -n 50
+          test -f "$TEMPLATE_DIR/android_debug.apk" || { echo "::error::android_debug.apk missing from export templates"; exit 1; }
+
+      - name: Configure Godot Android export environment
+        run: |
+          set -euo pipefail
+          echo "JAVA_HOME=$JAVA_HOME"
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          keytool -keyalg RSA -genkeypair -alias androiddebugkey -keypass android \
+            -keystore "$HOME/debug.keystore" -storepass android \
+            -dname "CN=Android Debug,O=Android,C=US" -validity 9999 -deststoretype pkcs12
+          mkdir -p ~/.config/godot
+          cat > ~/.config/godot/editor_settings-4.3.tres <<SETTINGS
+          [gd_resource type="EditorSettings" format=3]
+
+          [resource]
+          export/android/java_sdk_path = "${JAVA_HOME}"
+          export/android/android_sdk_path = "${ANDROID_HOME}"
+          export/android/debug_keystore = "${HOME}/debug.keystore"
+          export/android/debug_keystore_user = "androiddebugkey"
+          export/android/debug_keystore_pass = "android"
+          export/android/shutdown_adb_on_exit = true
+          SETTINGS
+          sed -i 's/^          //' ~/.config/godot/editor_settings-4.3.tres
+          cat ~/.config/godot/editor_settings-4.3.tres
+
+      - name: Import project resources
+        run: |
+          mkdir -p build
+          # The first import of a fresh checkout can exit non-zero while it builds caches; run twice.
+          godot --headless --path . --import > build/import-1.log 2>&1 || true
+          godot --headless --path . --import > build/import.log 2>&1 || true
+          cat build/import.log
+
+      - name: Check project for script errors
+        run: |
+          if grep -E "SCRIPT ERROR|Parse Error|Failed to load script" build/import-1.log build/import.log; then
+            echo "::error::GDScript errors found, see log above"
+            exit 1
+          fi
+          echo "No script errors found."
+
+      - name: Run headless smoke test (offline match with bots)
+        run: |
+          set -o pipefail
+          timeout 300 godot --headless --path . res://tests/smoke_test.tscn 2>&1 | tee build/smoke.log
+          grep -q "SMOKE TEST PASSED" build/smoke.log
+
+      - name: Export debug APK
+        run: |
+          set -o pipefail
+          godot --headless --verbose --path . --export-debug "Android Debug" build/ArcadeTag-debug.apk 2>&1 | tee build/export.log
+          test -s build/ArcadeTag-debug.apk || { echo "::error::APK was not produced, see export log"; exit 1; }
+          ls -la build/ArcadeTag-debug.apk
+
+      - name: Verify APK
+        run: |
+          "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --verbose build/ArcadeTag-debug.apk
+          "$ANDROID_HOME/build-tools/34.0.0/aapt2" dump badging build/ArcadeTag-debug.apk | head -n 8 || true
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ArcadeTag-debug-apk
+          path: src/ArcadeTagGame/build/ArcadeTag-debug.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload build logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs
+          path: src/ArcadeTagGame/build/*.log
+          if-no-files-found: ignore
+          retention-days: 14
